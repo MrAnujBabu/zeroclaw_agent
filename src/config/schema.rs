@@ -1979,6 +1979,7 @@ pub struct ChannelsConfig {
     pub lark: Option<LarkConfig>,
     pub dingtalk: Option<DingTalkConfig>,
     pub qq: Option<QQConfig>,
+    pub clawdtalk: Option<crate::channels::clawdtalk::ClawdTalkConfig>,
 }
 
 impl Default for ChannelsConfig {
@@ -1999,6 +2000,7 @@ impl Default for ChannelsConfig {
             lark: None,
             dingtalk: None,
             qq: None,
+            clawdtalk: None,
         }
     }
 }

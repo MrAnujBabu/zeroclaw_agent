@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod clawdtalk;
 pub mod dingtalk;
 pub mod discord;
 pub mod email_channel;
@@ -15,6 +16,7 @@ pub mod traits;
 pub mod whatsapp;
 
 pub use cli::CliChannel;
+pub use clawdtalk::{ClawdTalkChannel, ClawdTalkConfig};
 pub use dingtalk::DingTalkChannel;
 pub use discord::DiscordChannel;
 pub use email_channel::EmailChannel;
@@ -1257,6 +1259,7 @@ pub fn handle_command(command: crate::ChannelCommands, config: &Config) -> Resul
                 ("Lark", config.channels_config.lark.is_some()),
                 ("DingTalk", config.channels_config.dingtalk.is_some()),
                 ("QQ", config.channels_config.qq.is_some()),
+                ("ClawdTalk", config.channels_config.clawdtalk.is_some()),
             ] {
                 println!("  {} {name}", if configured { "✅" } else { "❌" });
             }
@@ -1433,6 +1436,13 @@ pub async fn doctor_channels(config: Config) -> Result<()> {
                 qq.app_secret.clone(),
                 qq.allowed_users.clone(),
             )),
+        ));
+    }
+
+    if let Some(ref ct) = config.channels_config.clawdtalk {
+        channels.push((
+            "ClawdTalk",
+            Arc::new(ClawdTalkChannel::new(ct.clone())),
         ));
     }
 
@@ -1745,6 +1755,10 @@ pub async fn start_channels(config: Config) -> Result<()> {
             qq.app_secret.clone(),
             qq.allowed_users.clone(),
         )));
+    }
+
+    if let Some(ref ct) = config.channels_config.clawdtalk {
+        channels.push(Arc::new(ClawdTalkChannel::new(ct.clone())));
     }
 
     if channels.is_empty() {
