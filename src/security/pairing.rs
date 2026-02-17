@@ -10,13 +10,26 @@
 
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 /// Maximum failed pairing attempts before lockout.
 const MAX_PAIR_ATTEMPTS: u32 = 5;
 /// Lockout duration after too many failed pairing attempts.
 const PAIR_LOCKOUT_SECS: u64 = 300; // 5 minutes
+/// Maximum client-specific brute-force counters retained in memory.
+const MAX_FAILED_CLIENTS: usize = 10_000;
+/// Time after which inactive client-specific counters are expired.
+const FAILED_ATTEMPT_RETENTION_SECS: u64 = 900; // 15 minutes
+/// Interval for sweeping stale client-specific counters.
+const FAILED_ATTEMPT_SWEEP_INTERVAL_SECS: u64 = 300; // 5 minutes
+
+#[derive(Debug, Clone, Copy)]
+struct FailedAttemptState {
+    count: u32,
+    lockout_until: Option<Instant>,
+    last_attempt: Instant,
+}
 
 /// Manages pairing state for the gateway.
 ///
@@ -31,8 +44,8 @@ pub struct PairingGuard {
     pairing_code: Mutex<Option<String>>,
     /// Set of SHA-256 hashed bearer tokens (persisted across restarts).
     paired_tokens: Mutex<HashSet<String>>,
-    /// Brute-force protection: failed attempt counter + lockout time.
-    failed_attempts: Mutex<(u32, Option<Instant>)>,
+    /// Brute-force protection: per-client failed attempt state + sweep marker.
+    failed_attempts: Mutex<(HashMap<String, FailedAttemptState>, Instant)>,
 }
 
 impl PairingGuard {
@@ -64,7 +77,7 @@ impl PairingGuard {
             require_pairing,
             pairing_code: Mutex::new(code),
             paired_tokens: Mutex::new(tokens),
-            failed_attempts: Mutex::new((0, None)),
+            failed_attempts: Mutex::new((HashMap::new(), Instant::now())),
         }
     }
 
@@ -78,18 +91,46 @@ impl PairingGuard {
         self.require_pairing
     }
 
-    /// Attempt to pair with the given code. Returns a bearer token on success.
-    /// Returns `Err(lockout_seconds)` if locked out due to brute force.
-    pub fn try_pair(&self, code: &str) -> Result<Option<String>, u64> {
-        // Check brute force lockout
+    fn normalize_client_key(client_key: &str) -> String {
+        let trimmed = client_key.trim();
+        if trimmed.is_empty() {
+            "unknown".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn prune_failed_attempts(attempts: &mut HashMap<String, FailedAttemptState>, now: Instant) {
+        let retention = Duration::from_secs(FAILED_ATTEMPT_RETENTION_SECS);
+        attempts.retain(|_, state| now.duration_since(state.last_attempt) <= retention);
+    }
+
+    /// Attempt to pair with the given code and client identity.
+    ///
+    /// Returns a bearer token on success.
+    /// Returns `Err(lockout_seconds)` if that specific client is locked out due to brute force.
+    pub fn try_pair_for_client(&self, code: &str, client_key: &str) -> Result<Option<String>, u64> {
+        let client_key = Self::normalize_client_key(client_key);
+        let now = Instant::now();
+
         {
-            let attempts = self.failed_attempts.lock();
-            if let (count, Some(locked_at)) = &*attempts {
-                if *count >= MAX_PAIR_ATTEMPTS {
-                    let elapsed = locked_at.elapsed().as_secs();
-                    if elapsed < PAIR_LOCKOUT_SECS {
-                        return Err(PAIR_LOCKOUT_SECS - elapsed);
+            let mut attempts = self.failed_attempts.lock();
+            let (attempts, last_sweep) = &mut *attempts;
+
+            if last_sweep.elapsed() >= Duration::from_secs(FAILED_ATTEMPT_SWEEP_INTERVAL_SECS) {
+                Self::prune_failed_attempts(attempts, now);
+                *last_sweep = now;
+            }
+
+            if let Some(state) = attempts.get_mut(&client_key) {
+                state.last_attempt = now;
+                if let Some(lockout_until) = state.lockout_until {
+                    if lockout_until > now {
+                        let remaining = lockout_until.duration_since(now).as_secs().max(1);
+                        return Err(remaining);
                     }
+                    state.count = 0;
+                    state.lockout_until = None;
                 }
             }
         }
@@ -98,10 +139,10 @@ impl PairingGuard {
             let mut pairing_code = self.pairing_code.lock();
             if let Some(ref expected) = *pairing_code {
                 if constant_time_eq(code.trim(), expected.trim()) {
-                    // Reset failed attempts on success
+                    // Reset failed attempts for this specific client on success.
                     {
                         let mut attempts = self.failed_attempts.lock();
-                        *attempts = (0, None);
+                        attempts.0.remove(&client_key);
                     }
                     let token = generate_token();
                     let mut tokens = self.paired_tokens.lock();
@@ -118,13 +159,48 @@ impl PairingGuard {
         // Increment failed attempts
         {
             let mut attempts = self.failed_attempts.lock();
-            attempts.0 += 1;
-            if attempts.0 >= MAX_PAIR_ATTEMPTS {
-                attempts.1 = Some(Instant::now());
+            let (attempts, last_sweep) = &mut *attempts;
+
+            if !attempts.contains_key(&client_key) && attempts.len() >= MAX_FAILED_CLIENTS {
+                // Opportunistic stale cleanup before bounded-cardinality eviction.
+                Self::prune_failed_attempts(attempts, now);
+                *last_sweep = now;
+
+                if attempts.len() >= MAX_FAILED_CLIENTS {
+                    let evict_key = attempts
+                        .iter()
+                        .min_by_key(|(_, state)| state.last_attempt)
+                        .map(|(key, _)| key.clone());
+                    if let Some(evict_key) = evict_key {
+                        attempts.remove(&evict_key);
+                    }
+                }
+            }
+
+            let state = attempts
+                .entry(client_key)
+                .or_insert_with(|| FailedAttemptState {
+                    count: 0,
+                    lockout_until: None,
+                    last_attempt: now,
+                });
+
+            state.count = state.count.saturating_add(1);
+            state.last_attempt = now;
+            if state.count >= MAX_PAIR_ATTEMPTS {
+                state.lockout_until = now.checked_add(Duration::from_secs(PAIR_LOCKOUT_SECS));
             }
         }
 
         Ok(None)
+    }
+
+    /// Attempt to pair with the given code.
+    ///
+    /// Uses a default identity key for backward compatibility. Gateway code should
+    /// prefer `try_pair_for_client` so brute-force lockouts stay client-scoped.
+    pub fn try_pair(&self, code: &str) -> Result<Option<String>, u64> {
+        self.try_pair_for_client(code, "global")
     }
 
     /// Check if a bearer token is valid (compares against stored hashes).
@@ -423,6 +499,96 @@ mod tests {
     }
 
     // ── Brute force protection ───────────────────────────────
+
+    #[test]
+    fn brute_force_lockout_is_scoped_per_client() {
+        let guard = PairingGuard::new(true, &[]);
+        for _ in 0..MAX_PAIR_ATTEMPTS {
+            let _ = guard.try_pair_for_client("wrong-client-a", "client-a");
+        }
+
+        assert!(guard
+            .try_pair_for_client("wrong-client-a", "client-a")
+            .is_err());
+        assert!(
+            guard
+                .try_pair_for_client("wrong-client-b", "client-b")
+                .is_ok(),
+            "Lockout for one client must not block another client"
+        );
+    }
+
+    #[test]
+    fn successful_pair_resets_only_requesting_client_state() {
+        let guard = PairingGuard::new(true, &[]);
+        let code = guard.pairing_code().unwrap().to_string();
+
+        for _ in 0..2 {
+            let _ = guard.try_pair_for_client("wrong-client-a", "client-a");
+            let _ = guard.try_pair_for_client("wrong-client-b", "client-b");
+        }
+
+        let token = guard.try_pair_for_client(&code, "client-a").unwrap();
+        assert!(token.is_some());
+
+        let attempts = guard.failed_attempts.lock();
+        assert!(
+            !attempts.0.contains_key("client-a"),
+            "Successful pairing should clear only requesting client state"
+        );
+        assert!(
+            attempts.0.contains_key("client-b"),
+            "Other client states should remain unchanged"
+        );
+    }
+
+    #[test]
+    fn failed_attempt_state_is_bounded_by_max_clients() {
+        let guard = PairingGuard::new(true, &[]);
+        {
+            let mut attempts = guard.failed_attempts.lock();
+            let now = Instant::now();
+            for i in 0..MAX_FAILED_CLIENTS {
+                attempts.0.insert(
+                    format!("seed-client-{i}"),
+                    FailedAttemptState {
+                        count: 1,
+                        lockout_until: None,
+                        last_attempt: now - Duration::from_secs((MAX_FAILED_CLIENTS - i) as u64),
+                    },
+                );
+            }
+            attempts.1 = now;
+        }
+
+        let _ = guard.try_pair_for_client("wrong-new-client", "new-client");
+        let attempts = guard.failed_attempts.lock();
+        assert_eq!(attempts.0.len(), MAX_FAILED_CLIENTS);
+        assert!(attempts.0.contains_key("new-client"));
+    }
+
+    #[test]
+    fn failed_attempt_sweep_prunes_expired_clients() {
+        let guard = PairingGuard::new(true, &[]);
+        {
+            let mut attempts = guard.failed_attempts.lock();
+            let now = Instant::now();
+            attempts.0.insert(
+                "stale-client".to_string(),
+                FailedAttemptState {
+                    count: 1,
+                    lockout_until: None,
+                    last_attempt: now - Duration::from_secs(FAILED_ATTEMPT_RETENTION_SECS + 1),
+                },
+            );
+            attempts.1 = now - Duration::from_secs(FAILED_ATTEMPT_SWEEP_INTERVAL_SECS + 1);
+        }
+
+        let _ = guard.try_pair_for_client("wrong-fresh", "fresh-client");
+        let attempts = guard.failed_attempts.lock();
+        assert!(!attempts.0.contains_key("stale-client"));
+        assert!(attempts.0.contains_key("fresh-client"));
+    }
 
     #[test]
     fn brute_force_lockout_after_max_attempts() {
