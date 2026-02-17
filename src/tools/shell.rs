@@ -85,6 +85,14 @@ impl Tool for ShellTool {
             }
         }
 
+        if let Some(path) = self.security.forbidden_path_argument(command) {
+            return Ok(ToolResult {
+                success: false,
+                output: String::new(),
+                error: Some(format!("Command blocked: forbidden path argument: {path}")),
+            });
+        }
+
         if !self.security.record_action() {
             return Ok(ToolResult {
                 success: false,
@@ -166,6 +174,7 @@ mod tests {
     use super::*;
     use crate::runtime::{NativeRuntime, RuntimeAdapter};
     use crate::security::{AutonomyLevel, SecurityPolicy};
+    use tempfile::TempDir;
 
     fn test_security(autonomy: AutonomyLevel) -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy {
@@ -222,6 +231,200 @@ mod tests {
         assert!(!result.success);
         let error = result.error.as_deref().unwrap_or("");
         assert!(error.contains("not allowed") || error.contains("high-risk"));
+    }
+
+    #[tokio::test]
+    async fn shell_blocks_forbidden_absolute_path_argument() {
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: std::env::temp_dir(),
+            allowed_commands: vec!["cat".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime());
+        let result = tool
+            .execute(json!({"command": "cat /etc/passwd"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("forbidden path argument"));
+    }
+
+    #[tokio::test]
+    async fn shell_blocks_forbidden_parent_path_argument() {
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: std::env::temp_dir(),
+            allowed_commands: vec!["cat".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime());
+        let result = tool
+            .execute(json!({"command": "cat ../outside.txt"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("forbidden path argument"));
+    }
+
+    #[tokio::test]
+    async fn shell_blocks_forbidden_option_assignment_path_argument() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("inside.txt"), "ok").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: tmp.path().to_path_buf(),
+            allowed_commands: vec!["grep".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime());
+        let result = tool
+            .execute(json!({"command": "grep --file=/etc/passwd root ./inside.txt"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("forbidden path argument"));
+    }
+
+    #[tokio::test]
+    async fn shell_blocks_forbidden_short_option_attached_path_argument() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("inside.txt"), "ok").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: tmp.path().to_path_buf(),
+            allowed_commands: vec!["grep".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime());
+        let result = tool
+            .execute(json!({"command": "grep -f/etc/passwd root ./inside.txt"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("forbidden path argument"));
+    }
+
+    #[tokio::test]
+    async fn shell_blocks_variable_expansion_path_argument() {
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: std::env::temp_dir(),
+            allowed_commands: vec!["cat".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime());
+        let result = tool
+            .execute(json!({"command": "cat $HOME/.ssh/id_rsa"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("not allowed"));
+    }
+
+    #[tokio::test]
+    async fn shell_blocks_env_assigned_variable_expansion_path_argument() {
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: std::env::temp_dir(),
+            allowed_commands: vec!["cat".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime());
+        let result = tool
+            .execute(json!({"command": "P=/etc/passwd cat $P"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("not allowed"));
+    }
+
+    #[tokio::test]
+    async fn shell_blocks_tilde_user_expansion_path_argument() {
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: std::env::temp_dir(),
+            allowed_commands: vec!["cat".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime());
+        let result = tool
+            .execute(json!({"command": "cat ~root/.ssh/id_rsa"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("forbidden path argument"));
+    }
+
+    #[tokio::test]
+    async fn shell_blocks_input_redirection_attached_path_argument() {
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: std::env::temp_dir(),
+            allowed_commands: vec!["cat".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime());
+        let result = tool
+            .execute(json!({"command": "cat </etc/passwd"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("not allowed"));
+    }
+
+    #[tokio::test]
+    async fn shell_allows_workspace_relative_path_argument() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("inside.txt"), "ok").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: tmp.path().to_path_buf(),
+            allowed_commands: vec!["cat".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime());
+        let result = tool
+            .execute(json!({"command": "cat ./inside.txt"}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert!(result.output.contains("ok"));
     }
 
     #[tokio::test]
@@ -312,23 +515,20 @@ mod tests {
     async fn shell_preserves_path_and_home() {
         let tool = ShellTool::new(test_security_with_env_cmd(), test_runtime());
 
-        let result = tool
-            .execute(json!({"command": "echo $HOME"}))
-            .await
-            .unwrap();
+        let result = tool.execute(json!({"command": "env"})).await.unwrap();
         assert!(result.success);
         assert!(
-            !result.output.trim().is_empty(),
+            result
+                .output
+                .lines()
+                .any(|line| line.starts_with("HOME=") && line.len() > "HOME=".len()),
             "HOME should be available in shell"
         );
-
-        let result = tool
-            .execute(json!({"command": "echo $PATH"}))
-            .await
-            .unwrap();
-        assert!(result.success);
         assert!(
-            !result.output.trim().is_empty(),
+            result
+                .output
+                .lines()
+                .any(|line| line.starts_with("PATH=") && line.len() > "PATH=".len()),
             "PATH should be available in shell"
         );
     }
