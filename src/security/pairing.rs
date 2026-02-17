@@ -548,13 +548,14 @@ mod tests {
         {
             let mut attempts = guard.failed_attempts.lock();
             let now = Instant::now();
+            let seeded_last_attempt = now.checked_sub(Duration::from_secs(1)).unwrap();
             for i in 0..MAX_FAILED_CLIENTS {
                 attempts.0.insert(
                     format!("seed-client-{i}"),
                     FailedAttemptState {
                         count: 1,
                         lockout_until: None,
-                        last_attempt: now - Duration::from_secs((MAX_FAILED_CLIENTS - i) as u64),
+                        last_attempt: seeded_last_attempt,
                     },
                 );
             }
@@ -578,10 +579,14 @@ mod tests {
                 FailedAttemptState {
                     count: 1,
                     lockout_until: None,
-                    last_attempt: now - Duration::from_secs(FAILED_ATTEMPT_RETENTION_SECS + 1),
+                    last_attempt: now
+                        .checked_sub(Duration::from_secs(FAILED_ATTEMPT_RETENTION_SECS + 1))
+                        .unwrap(),
                 },
             );
-            attempts.1 = now - Duration::from_secs(FAILED_ATTEMPT_SWEEP_INTERVAL_SECS + 1);
+            attempts.1 = now
+                .checked_sub(Duration::from_secs(FAILED_ATTEMPT_SWEEP_INTERVAL_SECS + 1))
+                .unwrap();
         }
 
         let _ = guard.try_pair_for_client("wrong-fresh", "fresh-client");
