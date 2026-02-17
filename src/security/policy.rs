@@ -184,6 +184,33 @@ fn contains_single_ampersand(s: &str) -> bool {
     false
 }
 
+/// Detect plain shell variable expansions like `$HOME`, `$1`, `$?`, etc.
+/// Escaped dollars (`\$`) are ignored.
+fn contains_shell_variable_expansion(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b != b'$' {
+            continue;
+        }
+        if i > 0 && bytes[i - 1] == b'\\' {
+            continue;
+        }
+        let Some(next) = bytes.get(i + 1).copied() else {
+            continue;
+        };
+        let next = next as char;
+        if next.is_ascii_alphanumeric()
+            || matches!(
+                next,
+                '_' | '{' | '(' | '#' | '?' | '!' | '$' | '*' | '@' | '-'
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl SecurityPolicy {
     /// Classify command risk. Any high-risk segment marks the whole command high.
     pub fn command_risk_level(&self, command: &str) -> CommandRiskLevel {
@@ -357,10 +384,12 @@ impl SecurityPolicy {
         }
 
         // Block subshell/expansion operators — these allow hiding arbitrary
-        // commands inside an allowed command (e.g. `echo $(rm -rf /)`)
+        // commands inside an allowed command (e.g. `echo $(rm -rf /)`) and
+        // bypassing path checks through variable indirection (e.g. `cat $HOME/...`)
         if command.contains('`')
             || command.contains("$(")
             || command.contains("${")
+            || contains_shell_variable_expansion(command)
             || command.contains("<(")
             || command.contains(">(")
         {
@@ -1106,6 +1135,13 @@ mod tests {
     fn command_injection_dollar_brace_blocked() {
         let p = default_policy();
         assert!(!p.is_command_allowed("echo ${IFS}cat${IFS}/etc/passwd"));
+    }
+
+    #[test]
+    fn command_injection_plain_dollar_var_blocked() {
+        let p = default_policy();
+        assert!(!p.is_command_allowed("cat $HOME/.ssh/id_rsa"));
+        assert!(!p.is_command_allowed("cat $SECRET_FILE"));
     }
 
     #[test]
