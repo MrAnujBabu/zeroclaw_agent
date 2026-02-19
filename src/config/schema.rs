@@ -1697,17 +1697,14 @@ impl Default for HooksConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuiltinHooksConfig {
-    pub session_memory: bool,
+    /// Enable the command-logger hook (logs tool calls for auditing).
     pub command_logger: bool,
-    pub boot_script: bool,
 }
 
 impl Default for BuiltinHooksConfig {
     fn default() -> Self {
         Self {
-            session_memory: true,
             command_logger: false,
-            boot_script: true,
         }
     }
 }
