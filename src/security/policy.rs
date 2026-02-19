@@ -184,6 +184,45 @@ fn contains_single_ampersand(s: &str) -> bool {
     false
 }
 
+fn is_env_assignment(word: &str) -> bool {
+    word.contains('=')
+        && word
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+fn strip_wrapping_quotes(token: &str) -> &str {
+    token.trim_matches(|c| c == '"' || c == '\'')
+}
+
+fn looks_like_path(candidate: &str) -> bool {
+    candidate.starts_with('/')
+        || candidate.starts_with("./")
+        || candidate.starts_with("../")
+        || candidate.starts_with('~')
+        || candidate == "."
+        || candidate == ".."
+        || candidate.contains('/')
+}
+
+fn attached_short_option_value(token: &str) -> Option<&str> {
+    // Examples:
+    // -f/etc/passwd   -> /etc/passwd
+    // -C../outside    -> ../outside
+    // -I./include     -> ./include
+    let body = token.strip_prefix('-')?;
+    if body.starts_with('-') || body.len() < 2 {
+        return None;
+    }
+    let value = body[1..].trim_start_matches('=').trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
 impl SecurityPolicy {
     /// Classify command risk. Any high-risk segment marks the whole command high.
     pub fn command_risk_level(&self, command: &str) -> CommandRiskLevel {
@@ -345,11 +384,12 @@ impl SecurityPolicy {
     /// Check if a shell command is allowed.
     ///
     /// Validates the **entire** command string, not just the first word:
-    /// - Blocks subshell operators (`` ` ``, `$(`) that hide arbitrary execution
+    /// - Blocks shell expansion operators (`` ` ``, `$(`, `${`, `$VAR`) that hide
+    ///   arbitrary execution/paths
     /// - Splits on command separators (`|`, `&&`, `||`, `;`, newlines) and
     ///   validates each sub-command against the allowlist
     /// - Blocks single `&` background chaining (`&&` remains supported)
-    /// - Blocks output redirections (`>`, `>>`) that could write outside workspace
+    /// - Blocks shell redirections (`<`, `>`, `>>`) that can bypass path policy
     /// - Blocks dangerous arguments (e.g. `find -exec`, `git config`)
     pub fn is_command_allowed(&self, command: &str) -> bool {
         if self.autonomy == AutonomyLevel::ReadOnly {
@@ -361,14 +401,15 @@ impl SecurityPolicy {
         if command.contains('`')
             || command.contains("$(")
             || command.contains("${")
+            || command.contains('$')
             || command.contains("<(")
             || command.contains(">(")
         {
             return false;
         }
 
-        // Block output redirections — they can write to arbitrary paths
-        if command.contains('>') {
+        // Block shell redirections — they can read/write arbitrary paths.
+        if command.contains('>') || command.contains('<') {
             return false;
         }
 
@@ -461,6 +502,70 @@ impl SecurityPolicy {
         }
     }
 
+    /// Return the first path-like argument blocked by path policy.
+    ///
+    /// This is best-effort token parsing for shell commands and is intended
+    /// as a safety gate before command execution.
+    pub fn forbidden_path_argument(&self, command: &str) -> Option<String> {
+        let mut normalized = command.to_string();
+        for sep in ["&&", "||"] {
+            normalized = normalized.replace(sep, "\x00");
+        }
+        for sep in ['\n', ';', '|'] {
+            normalized = normalized.replace(sep, "\x00");
+        }
+
+        for segment in normalized.split('\x00') {
+            let tokens: Vec<&str> = segment.split_whitespace().collect();
+            if tokens.is_empty() {
+                continue;
+            }
+
+            // Skip leading env assignments and executable token.
+            let mut idx = 0;
+            while idx < tokens.len() && is_env_assignment(tokens[idx]) {
+                idx += 1;
+            }
+            if idx >= tokens.len() {
+                continue;
+            }
+            idx += 1;
+
+            for token in &tokens[idx..] {
+                let candidate = strip_wrapping_quotes(token);
+                if candidate.is_empty() || candidate.contains("://") {
+                    continue;
+                }
+
+                // Handle option assignment forms like `--file=/etc/passwd`.
+                if candidate.starts_with('-') {
+                    if let Some((_, value)) = candidate.split_once('=') {
+                        let option_value = strip_wrapping_quotes(value.trim());
+                        if !option_value.is_empty()
+                            && looks_like_path(option_value)
+                            && !self.is_path_allowed(option_value)
+                        {
+                            return Some(option_value.to_string());
+                        }
+                    }
+                    if let Some(value) = attached_short_option_value(candidate) {
+                        let option_value = strip_wrapping_quotes(value);
+                        if looks_like_path(option_value) && !self.is_path_allowed(option_value) {
+                            return Some(option_value.to_string());
+                        }
+                    }
+                    continue;
+                }
+
+                if looks_like_path(candidate) && !self.is_path_allowed(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+
+        None
+    }
+
     /// Check if a file path is allowed (no path traversal, within workspace)
     pub fn is_path_allowed(&self, path: &str) -> bool {
         // Block null bytes (can truncate paths in C-backed syscalls)
@@ -482,13 +587,20 @@ impl SecurityPolicy {
             return false;
         }
 
-        // Expand tilde for comparison
-        let expanded = if let Some(stripped) = path.strip_prefix("~/") {
-            if let Some(home) = std::env::var("HOME").ok().map(PathBuf::from) {
-                home.join(stripped).to_string_lossy().to_string()
-            } else {
-                path.to_string()
-            }
+        // Expand leading "~" for comparison. Reject "~user" forms because
+        // the shell expands them at runtime and they can escape workspace policy.
+        let expanded = if path == "~" {
+            let Some(home) = std::env::var("HOME").ok().map(PathBuf::from) else {
+                return false;
+            };
+            home.to_string_lossy().to_string()
+        } else if let Some(stripped) = path.strip_prefix("~/") {
+            let Some(home) = std::env::var("HOME").ok().map(PathBuf::from) else {
+                return false;
+            };
+            home.join(stripped).to_string_lossy().to_string()
+        } else if path.starts_with('~') {
+            return false;
         } else {
             path.to_string()
         };
@@ -1084,6 +1196,8 @@ mod tests {
         let p = default_policy();
         assert!(!p.is_command_allowed("echo secret > /etc/crontab"));
         assert!(!p.is_command_allowed("ls >> /tmp/exfil.txt"));
+        assert!(!p.is_command_allowed("cat </etc/passwd"));
+        assert!(!p.is_command_allowed("cat</etc/passwd"));
     }
 
     #[test]
@@ -1109,6 +1223,14 @@ mod tests {
     }
 
     #[test]
+    fn command_variable_expansion_blocked() {
+        let p = default_policy();
+        assert!(!p.is_command_allowed("echo $HOME"));
+        assert!(!p.is_command_allowed("cat $HOME/.ssh/id_rsa"));
+        assert!(!p.is_command_allowed("P=/etc/passwd cat $P"));
+    }
+
+    #[test]
     fn command_injection_tee_blocked() {
         let p = default_policy();
         assert!(!p.is_command_allowed("echo secret | tee /etc/crontab"));
@@ -1131,6 +1253,93 @@ mod tests {
         assert!(p.is_command_allowed("LANG=C grep pattern file"));
         // env assignment + disallowed command — blocked
         assert!(!p.is_command_allowed("FOO=bar rm -rf /"));
+    }
+
+    #[test]
+    fn forbidden_path_argument_detects_absolute_path() {
+        let p = default_policy();
+        assert_eq!(
+            p.forbidden_path_argument("cat /etc/passwd"),
+            Some("/etc/passwd".into())
+        );
+    }
+
+    #[test]
+    fn forbidden_path_argument_detects_parent_dir_reference() {
+        let p = default_policy();
+        assert_eq!(
+            p.forbidden_path_argument("cat ../secret.txt"),
+            Some("../secret.txt".into())
+        );
+        assert_eq!(
+            p.forbidden_path_argument("find .. -name '*.rs'"),
+            Some("..".into())
+        );
+    }
+
+    #[test]
+    fn forbidden_path_argument_allows_workspace_relative_paths() {
+        let p = default_policy();
+        assert_eq!(p.forbidden_path_argument("cat src/main.rs"), None);
+        assert_eq!(p.forbidden_path_argument("grep -r todo ./src"), None);
+    }
+
+    #[test]
+    fn forbidden_path_argument_detects_option_assignment_paths() {
+        let p = default_policy();
+        assert_eq!(
+            p.forbidden_path_argument("grep --file=/etc/passwd root ./src"),
+            Some("/etc/passwd".into())
+        );
+        assert_eq!(
+            p.forbidden_path_argument("cat --input=../secret.txt"),
+            Some("../secret.txt".into())
+        );
+    }
+
+    #[test]
+    fn forbidden_path_argument_allows_safe_option_assignment_paths() {
+        let p = default_policy();
+        assert_eq!(
+            p.forbidden_path_argument("grep --file=./patterns.txt root ./src"),
+            None
+        );
+    }
+
+    #[test]
+    fn forbidden_path_argument_detects_short_option_attached_paths() {
+        let p = default_policy();
+        assert_eq!(
+            p.forbidden_path_argument("grep -f/etc/passwd root ./src"),
+            Some("/etc/passwd".into())
+        );
+        assert_eq!(
+            p.forbidden_path_argument("git -C../outside status"),
+            Some("../outside".into())
+        );
+    }
+
+    #[test]
+    fn forbidden_path_argument_detects_tilde_user_paths() {
+        let p = default_policy();
+        assert_eq!(
+            p.forbidden_path_argument("cat ~root/.ssh/id_rsa"),
+            Some("~root/.ssh/id_rsa".into())
+        );
+        assert_eq!(
+            p.forbidden_path_argument("ls ~nobody"),
+            Some("~nobody".into())
+        );
+    }
+
+    #[test]
+    fn forbidden_path_argument_allows_safe_short_option_attached_paths() {
+        let p = default_policy();
+        assert_eq!(
+            p.forbidden_path_argument("grep -f./patterns.txt root ./src"),
+            None
+        );
+        assert_eq!(p.forbidden_path_argument("git -C./repo status"), None);
     }
 
     // ── Edge cases: path traversal ──────────────────────────
@@ -1172,6 +1381,8 @@ mod tests {
         };
         assert!(!p.is_path_allowed("~/.ssh/id_rsa"));
         assert!(!p.is_path_allowed("~/.gnupg/secring.gpg"));
+        assert!(!p.is_path_allowed("~root/.ssh/id_rsa"));
+        assert!(!p.is_path_allowed("~nobody"));
     }
 
     #[test]
