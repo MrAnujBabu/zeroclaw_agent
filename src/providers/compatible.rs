@@ -175,16 +175,65 @@ struct ResponseMessage {
     tool_calls: Option<Vec<ToolCall>>,
 }
 
+/// Tool call structure with enhanced compatibility for Chinese providers.
+/// DeepSeek, GLM, and Moonshot may return slightly different formats.
 #[derive(Debug, Deserialize, Serialize)]
 struct ToolCall {
     #[serde(rename = "type")]
+    #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
     function: Option<Function>,
+    
+    // Compatibility: Some providers (e.g., older GLM) may use 'name' directly
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+    
+    // Compatibility: DeepSeek sometimes wraps arguments differently
+    #[serde(rename = "parameters", default)]
+    parameters: Option<serde_json::Value>,
+}
+
+impl ToolCall {
+    /// Extract function name with fallback logic for various provider formats
+    fn function_name(&self) -> Option<String> {
+        // Standard OpenAI format: tool_calls[].function.name
+        if let Some(ref func) = self.function {
+            if let Some(ref name) = func.name {
+                return Some(name.clone());
+            }
+        }
+        // Fallback: direct name field
+        self.name.clone()
+    }
+    
+    /// Extract arguments with fallback logic and type conversion
+    fn function_arguments(&self) -> Option<String> {
+        // Standard OpenAI format: tool_calls[].function.arguments (string)
+        if let Some(ref func) = self.function {
+            if let Some(ref args) = func.arguments {
+                return Some(args.clone());
+            }
+        }
+        // Fallback: direct arguments field
+        if let Some(ref args) = self.arguments {
+            return Some(args.clone());
+        }
+        // Compatibility: Some providers return parameters as object instead of string
+        if let Some(ref params) = self.parameters {
+            return serde_json::to_string(params).ok();
+        }
+        None
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Function {
+    #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
     arguments: Option<String>,
 }
 
@@ -643,9 +692,26 @@ impl Provider for OpenAiCompatibleProvider {
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|tc| {
-                    let function = tc.function?;
-                    let name = function.name?;
-                    let arguments = function.arguments.unwrap_or_else(|| "{}".to_string());
+                    // Enhanced compatibility: try multiple field extraction strategies
+                    let name = tc.function_name()?;
+                    let arguments = tc.function_arguments()
+                        .unwrap_or_else(|| "{}".to_string());
+                    
+                    // Validate arguments are valid JSON
+                    if serde_json::from_str::<serde_json::Value>(&arguments).is_err() {
+                        tracing::warn!(
+                            provider = %self.name,
+                            function = %name,
+                            arguments = %arguments,
+                            "Invalid JSON in tool call arguments, using empty object"
+                        );
+                        return Some(ProviderToolCall {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name,
+                            arguments: "{}".to_string(),
+                        });
+                    }
+                    
                     Some(ProviderToolCall {
                         id: uuid::Uuid::new_v4().to_string(),
                         name,
@@ -658,6 +724,15 @@ impl Provider for OpenAiCompatibleProvider {
                 text: message.content,
                 tool_calls,
             });
+        } else {
+            // Log parsing failure for debugging
+            if text.contains("tool_calls") || text.contains("function_call") {
+                tracing::debug!(
+                    provider = %self.name,
+                    response_preview = %text.chars().take(200).collect::<String>(),
+                    "Failed to parse tool_calls from response, treating as plain text"
+                );
+            }
         }
 
         Ok(ProviderChatResponse {

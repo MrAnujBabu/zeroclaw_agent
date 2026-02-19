@@ -343,6 +343,61 @@ fn parse_tool_calls_from_json_value(value: &serde_json::Value) -> Vec<ParsedTool
     calls
 }
 
+/// Parse XML-style tool calls (DeepSeek/GLM format).
+/// Handles format like:
+/// <tool_call>
+/// <memory_recall>
+/// <query>...</query>
+/// </memory_recall>
+/// </tool_call>
+fn parse_xml_tool_calls(xml_content: &str) -> Option<Vec<ParsedToolCall>> {
+    let mut calls = Vec::new();
+    let trimmed = xml_content.trim();
+    
+    // Check if it looks like XML (starts with < and contains >)
+    if !trimmed.starts_with('<') || !trimmed.contains('>') {
+        return None;
+    }
+    
+    // Try to extract tool name and arguments from XML
+    // Pattern: <tool_name>...content...</tool_name>
+    let re = regex::Regex::new(r"<([a-zA-Z_][a-zA-Z0-9_]*)>(.*?)</\1>").ok()?;
+    
+    for cap in re.captures_iter(trimmed) {
+        let tool_name = cap[1].to_string();
+        let inner_content = &cap[2];
+        
+        // Parse inner content as arguments
+        let mut args = serde_json::Map::new();
+        
+        // Look for nested tags like <query>value</query>
+        let inner_re = regex::Regex::new(r"<([a-zA-Z_][a-zA-Z0-9_]*)>([^<]*)</\1>").ok()?;
+        for inner_cap in inner_re.captures_iter(inner_content) {
+            let key = inner_cap[1].to_string();
+            let value = inner_cap[2].trim().to_string();
+            if !value.is_empty() {
+                args.insert(key, serde_json::Value::String(value));
+            }
+        }
+        
+        // If no nested tags, use the entire inner content as a single argument
+        if args.is_empty() && !inner_content.trim().is_empty() {
+            args.insert("content".to_string(), serde_json::Value::String(inner_content.trim().to_string()));
+        }
+        
+        calls.push(ParsedToolCall {
+            name: tool_name,
+            arguments: serde_json::Value::Object(args),
+        });
+    }
+    
+    if calls.is_empty() {
+        None
+    } else {
+        Some(calls)
+    }
+}
+
 const TOOL_CALL_OPEN_TAGS: [&str; 3] = ["<tool_call>", "<toolcall>", "<tool-call>"];
 
 fn find_first_tag<'a>(haystack: &str, tags: &'a [&'a str]) -> Option<(usize, &'a str)> {
@@ -588,6 +643,8 @@ fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
         if let Some(close_idx) = after_open.find(close_tag) {
             let inner = &after_open[..close_idx];
             let mut parsed_any = false;
+            
+            // Try JSON format first
             let json_values = extract_json_values(inner);
             for value in json_values {
                 let parsed_calls = parse_tool_calls_from_json_value(&value);
@@ -596,9 +653,17 @@ fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
                     calls.extend(parsed_calls);
                 }
             }
+            
+            // If JSON parsing failed, try XML format (DeepSeek/GLM style)
+            if !parsed_any {
+                if let Some(xml_calls) = parse_xml_tool_calls(inner) {
+                    calls.extend(xml_calls);
+                    parsed_any = true;
+                }
+            }
 
             if !parsed_any {
-                tracing::warn!("Malformed <tool_call> JSON: expected tool-call object in tag body");
+                tracing::warn!("Malformed <tool_call>: expected tool-call object in tag body (tried JSON and XML)");
             }
 
             remaining = &after_open[close_idx + close_tag.len()..];
