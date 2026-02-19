@@ -167,13 +167,4 @@ This patch enhances OpenAiCompatibleProvider with:
 
 Fixes: Malformed <tool_call> JSON errors with Chinese providers"
 
-Write-Host ""
-Write-Host "📤 请手动推送分支到 GitHub：" -ForegroundColor Yellow
-Write-Host "   git push origin $branchName" -ForegroundColor Cyan
-Write-Host ""
-Write-Host "🔗 然后访问 GitHub 创建 Pull Request：" -ForegroundColor Yellow
-$remoteUrl = git remote get-url origin
-$forkUrl = $remoteUrl -replace "git@github.com:", "https://github.com/"
-Write-Host "   $forkUrl/pull/new/$branchName" -ForegroundColor Cyan
-Write-Host ""
-Write-Host "🎉 完成！感谢你对开源社区的贡献！" -ForegroundColor Green
+
