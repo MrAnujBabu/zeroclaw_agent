@@ -1355,11 +1355,7 @@ async fn process_channel_message(
             // ── Hook: on_message_sending (modifying) ─────────
             let response = if let Some(hooks) = &ctx.hooks {
                 match hooks
-                    .run_on_message_sending(
-                        msg.channel.clone(),
-                        msg.reply_target.clone(),
-                        response,
-                    )
+                    .run_on_message_sending(msg.channel.clone(), msg.reply_target.clone(), response)
                     .await
                 {
                     crate::hooks::HookResult::Cancel(reason) => {
