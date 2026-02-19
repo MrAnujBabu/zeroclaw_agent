@@ -226,6 +226,7 @@ fn has_supervised_channels(config: &Config) -> bool {
         dingtalk,
         linq,
         qq,
+        nostr,
         ..
     } = &config.channels_config;
 
@@ -243,6 +244,7 @@ fn has_supervised_channels(config: &Config) -> bool {
         || dingtalk.is_some()
         || linq.is_some()
         || qq.is_some()
+        || nostr.is_some()
 }
 
 #[cfg(test)]
