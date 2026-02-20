@@ -72,8 +72,7 @@ struct GenerateContentRequest {
 #[derive(Debug, Serialize)]
 struct InternalGenerateContentRequest {
     model: String,
-    #[serde(rename = "generationConfig")]
-    generation_config: GenerationConfig,
+    generation_config: InternalGenerationConfig,
     contents: Vec<Content>,
     #[serde(skip_serializing_if = "Option::is_none")]
     system_instruction: Option<Content>,
@@ -95,6 +94,12 @@ struct Part {
 struct GenerationConfig {
     temperature: f64,
     #[serde(rename = "maxOutputTokens")]
+    max_output_tokens: u32,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct InternalGenerationConfig {
+    temperature: f64,
     max_output_tokens: u32,
 }
 
@@ -290,7 +295,10 @@ impl GeminiProvider {
                 // Internal API expects the model in the request body envelope
                 let internal_request = InternalGenerateContentRequest {
                     model: Self::format_model_name(model),
-                    generation_config: request.generation_config.clone(),
+                    generation_config: InternalGenerationConfig {
+                        temperature: request.generation_config.temperature,
+                        max_output_tokens: request.generation_config.max_output_tokens,
+                    },
                     contents: request
                         .contents
                         .iter()
@@ -682,7 +690,7 @@ mod tests {
     fn internal_request_includes_model() {
         let request = InternalGenerateContentRequest {
             model: "models/gemini-3-pro-preview".to_string(),
-            generation_config: GenerationConfig {
+            generation_config: InternalGenerationConfig {
                 temperature: 0.7,
                 max_output_tokens: 8192,
             },
@@ -697,6 +705,8 @@ mod tests {
 
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("\"model\":\"models/gemini-3-pro-preview\""));
+        assert!(json.contains("\"generation_config\""));
+        assert!(json.contains("\"max_output_tokens\":8192"));
         assert!(json.contains("\"role\":\"user\""));
         assert!(json.contains("\"temperature\":0.7"));
     }
