@@ -285,6 +285,12 @@ fn normalize_cached_channel_turns(turns: Vec<ChatMessage>) -> Vec<ChatMessage> {
                 normalized.push(turn);
                 expecting_user = true;
             }
+            (false, "user") => {
+                // Merge consecutive user turns (e.g. interrupted request)
+                if let Some(last) = normalized.last_mut() {
+                    last.content = format!("{}\n\n{}", last.content, turn.content);
+                }
+            }
             _ => {}
         }
     }
@@ -1152,9 +1158,17 @@ async fn process_channel_message(
     let mut prior_turns = normalize_cached_channel_turns(prior_turns_raw);
     // Keep persisted history clean (raw user text), but inject memory context
     // for the current provider call by enriching the newest user turn only.
-    if let Some(last_turn) = prior_turns.last_mut() {
-        if last_turn.role == "user" {
-            last_turn.content = enriched_message.clone();
+    // When consecutive user turns were merged, the current message is the last
+    // segment; replace only that suffix so earlier merged content is preserved.
+    if !memory_context.is_empty() {
+        if let Some(last_turn) = prior_turns.last_mut() {
+            if last_turn.role == "user" {
+                if let Some(prefix) = last_turn.content.strip_suffix(&msg.content) {
+                    last_turn.content = format!("{prefix}{enriched_message}");
+                } else {
+                    last_turn.content = enriched_message.clone();
+                }
+            }
         }
     }
 
@@ -5007,5 +5021,47 @@ Mon Feb 20
             .unwrap_or("")
             .contains("listen boom"));
         assert!(calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn normalize_merges_consecutive_user_turns() {
+        let turns = vec![ChatMessage::user("hello"), ChatMessage::user("world")];
+        let result = normalize_cached_channel_turns(turns);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].role, "user");
+        assert_eq!(result[0].content, "hello\n\nworld");
+    }
+
+    #[test]
+    fn normalize_preserves_strict_alternation() {
+        let turns = vec![
+            ChatMessage::user("hello"),
+            ChatMessage::assistant("hi"),
+            ChatMessage::user("bye"),
+        ];
+        let result = normalize_cached_channel_turns(turns);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].content, "hello");
+        assert_eq!(result[1].content, "hi");
+        assert_eq!(result[2].content, "bye");
+    }
+
+    #[test]
+    fn normalize_merges_multiple_consecutive_user_turns() {
+        let turns = vec![
+            ChatMessage::user("a"),
+            ChatMessage::user("b"),
+            ChatMessage::user("c"),
+        ];
+        let result = normalize_cached_channel_turns(turns);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].role, "user");
+        assert_eq!(result[0].content, "a\n\nb\n\nc");
+    }
+
+    #[test]
+    fn normalize_empty_input() {
+        let result = normalize_cached_channel_turns(vec![]);
+        assert!(result.is_empty());
     }
 }
