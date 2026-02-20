@@ -365,6 +365,13 @@ Examples:
         #[command(subcommand)]
         config_command: ConfigCommands,
     },
+
+    /// Manage JavaScript/TypeScript plugins
+    #[cfg(feature = "js")]
+    Plugin {
+        #[command(subcommand)]
+        plugin_command: zeroclaw::js::cli::PluginCommands,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -910,6 +917,11 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         },
+
+        #[cfg(feature = "js")]
+        Commands::Plugin { plugin_command } => tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(plugin_command.run()),
     }
 }
 
