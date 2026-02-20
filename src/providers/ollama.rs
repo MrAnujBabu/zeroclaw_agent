@@ -1,6 +1,6 @@
 use crate::multimodal;
 use crate::providers::traits::{
-    ChatMessage, ChatResponse, Provider, ProviderCapabilities, ToolCall,
+    ChatMessage, ChatResponse, Provider, ProviderCapabilities, TokenUsage, ToolCall,
 };
 use async_trait::async_trait;
 use reqwest::Client;
@@ -63,6 +63,10 @@ struct Options {
 #[derive(Debug, Deserialize)]
 struct ApiChatResponse {
     message: ResponseMessage,
+    #[serde(default)]
+    prompt_eval_count: Option<u64>,
+    #[serde(default)]
+    eval_count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -590,6 +594,15 @@ impl Provider for OllamaProvider {
             )
             .await?;
 
+        let usage = if response.prompt_eval_count.is_some() || response.eval_count.is_some() {
+            Some(TokenUsage {
+                input_tokens: response.prompt_eval_count,
+                output_tokens: response.eval_count,
+            })
+        } else {
+            None
+        };
+
         // Native tool calls returned by the model.
         if !response.message.tool_calls.is_empty() {
             let tool_calls: Vec<ToolCall> = response
@@ -617,7 +630,7 @@ impl Provider for OllamaProvider {
             return Ok(ChatResponse {
                 text,
                 tool_calls,
-                usage: None,
+                usage,
             });
         }
 
@@ -635,7 +648,7 @@ impl Provider for OllamaProvider {
                         if thinking.len() > 200 { &thinking[..200] } else { thinking }
                     )),
                     tool_calls: vec![],
-                    usage: None,
+                    usage,
                 });
             }
             tracing::warn!("Ollama returned empty content with no tool calls");
@@ -643,7 +656,7 @@ impl Provider for OllamaProvider {
         Ok(ChatResponse {
             text: Some(content),
             tool_calls: vec![],
-            usage: None,
+            usage,
         })
     }
 
@@ -953,5 +966,25 @@ mod tests {
         let caps = <OllamaProvider as Provider>::capabilities(&provider);
         assert!(caps.native_tool_calling);
         assert!(caps.vision);
+    }
+
+    #[test]
+    fn api_response_parses_eval_counts() {
+        let json = r#"{
+            "message": {"content": "Hello", "tool_calls": []},
+            "prompt_eval_count": 50,
+            "eval_count": 25
+        }"#;
+        let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.prompt_eval_count, Some(50));
+        assert_eq!(resp.eval_count, Some(25));
+    }
+
+    #[test]
+    fn api_response_parses_without_eval_counts() {
+        let json = r#"{"message": {"content": "Hello", "tool_calls": []}}"#;
+        let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
+        assert!(resp.prompt_eval_count.is_none());
+        assert!(resp.eval_count.is_none());
     }
 }
